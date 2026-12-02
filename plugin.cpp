@@ -3,6 +3,7 @@
 #include <nix/store/content-address.hh>
 #include <nix/store/store-api.hh>
 #include <nix/util/environment-variables.hh>
+#include <nix/util/file-descriptor.hh>
 #include <nix/util/file-system.hh>
 #include <nix/util/hash.hh>
 #include <nix/util/logging.hh>
@@ -151,9 +152,7 @@ static StorePath resolveAge(
         state.error<ThrownError>("%s", msg).atPos(pos).debugThrow();
     }
 
-    auto encryptedPath = std::filesystem::path(encryptedFile.path.abs());
-
-    if (!std::filesystem::exists(encryptedPath))
+    if (!encryptedFile.pathExists())
         state
             .error<EvalError>(
                 "%s: file '%s' does not exist. "
@@ -163,9 +162,30 @@ static StorePath resolveAge(
             .atPos(pos)
             .debugThrow();
 
+    // Read through Nix's source accessor rather than the raw filesystem.
+    // Since Nix 2.35, flake sources are no longer eagerly copied to the store,
+    // so a path like /nix/store/...-source/foo.age may not exist on disk even
+    // though Nix can read it (the accessor maps it back to the checkout).
+    std::string ciphertext;
+    try {
+        ciphertext = encryptedFile.readFile();
+    } catch (Error & e) {
+        state
+            .error<EvalError>("%s: cannot read '%s': %s", who, encryptedFile, e.msg())
+            .atPos(pos)
+            .debugThrow();
+    }
+
+    // age wants a path and runProgram has no stdin option, so hand it a
+    // temporary copy of the ciphertext (which is not secret).
+    auto [tmpFd, tmpPath] = createTempFile("mini-agenix");
+    AutoDelete tmpDelete(tmpPath, false);
+    writeFull(tmpFd.get(), ciphertext);
+    tmpFd.close();
+
     std::string content;
     try {
-        content = decryptWithAge(encryptedPath, discovery.usable);
+        content = decryptWithAge(tmpPath, discovery.usable);
     } catch (ExecError & e) {
         state
             .error<EvalError>(
